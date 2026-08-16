@@ -16,6 +16,7 @@ from openpyxl.utils.dataframe import dataframe_to_rows
 from openpyxl.worksheet.datavalidation import DataValidation
 
 VAT = 1.20
+REPORTING_MONTHS = ("2026-06", "2026-07")
 ROOT = Path(__file__).resolve().parents[2]
 DATA_PATH = ROOT / "data" / "candidate_data.xlsx"
 OUTPUT_DIR = ROOT / "deliverables"
@@ -372,9 +373,9 @@ def pnl_table(
             orders_cnt = f["order_id"].nunique()
             avg_check = revenue / orders_cnt if orders_cnt else np.nan
             avg_price = revenue / units if units else np.nan
-            before = f["line_gross_before_discount"].fillna(f["quantity"] * 0).sum() / VAT
+            before = f["line_gross_before_discount"].fillna(0).sum() / VAT
             after = f["line_gross_after_discount"].fillna(f["revenue_ex_vat"]).sum() / VAT
-            if before > 0 and not f["line_gross_before_discount"].isna().all():
+            if before > 0:
                 avg_discount = 1 - after / before
             else:
                 avg_discount = np.nan
@@ -402,12 +403,15 @@ def pnl_table(
                 {
                     "month": month,
                     "brand_code": brand,
+                    "in_reporting_period": month in REPORTING_MONTHS,
                     "revenue_ex_vat": revenue,
                     "unique_orders": orders_cnt,
                     "units": units,
                     "avg_check": avg_check,
                     "avg_price": avg_price,
                     "avg_discount": avg_discount,
+                    "discount_before_ex_vat": before,
+                    "discount_after_ex_vat": after,
                     "cogs": cogs,
                     "gross_profit": gross,
                     "gross_margin": gross / revenue if revenue else np.nan,
@@ -445,6 +449,242 @@ def channel_sku_tables(fact: pd.DataFrame, orders_clean: pd.DataFrame) -> tuple[
     return channel, sku
 
 
+def split_pnl(pnl: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    management = pnl[pnl["month"].isin(REPORTING_MONTHS)].drop(columns=["in_reporting_period"]).copy()
+    august = pnl[~pnl["month"].isin(REPORTING_MONTHS)].drop(columns=["in_reporting_period"]).copy()
+    return management, august
+
+
+def recognition_rules_table() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "object": "order_status",
+                "value": "DELIVERED",
+                "revenue_orders": "Включать (line calc ex VAT)",
+                "revenue_1c": "Master source; по realization_date",
+                "payments": "Ожидается SALE; комиссия по месяцу реализации",
+                "reconciliation": "Базовый признанный статус",
+            },
+            {
+                "object": "order_status",
+                "value": "CANCELLED",
+                "revenue_orders": "Исключать",
+                "revenue_1c": "Не должно быть реализации; если есть — ошибка",
+                "payments": "SALE не ожидается",
+                "reconciliation": "Исключить из признанной выручки",
+            },
+            {
+                "object": "order_status",
+                "value": "RETURNED",
+                "revenue_orders": "Исключать",
+                "revenue_1c": "Не признавать; проверить наличие реализации",
+                "payments": "REFUND со знаком минус ex VAT",
+                "reconciliation": "Netting через payments",
+            },
+            {
+                "object": "order_status",
+                "value": "IN_TRANSIT",
+                "revenue_orders": "Не включать в факт",
+                "revenue_1c": "Не признавать до DELIVERED",
+                "payments": "SALE не ожидается",
+                "reconciliation": "WIP; не в P&L",
+            },
+            {
+                "object": "operation_type",
+                "value": "SALE",
+                "revenue_orders": "—",
+                "revenue_1c": "—",
+                "payments": "amount/1.20 → ex VAT",
+                "reconciliation": "Сверка с orders/1C по order_id",
+            },
+            {
+                "object": "operation_type",
+                "value": "REFUND",
+                "revenue_orders": "—",
+                "revenue_1c": "—",
+                "payments": "−amount/1.20",
+                "reconciliation": "Уменьшает payment bucket",
+            },
+            {
+                "object": "period_rule",
+                "value": "realization_date",
+                "revenue_orders": "Для сверки — join к sales_1c",
+                "revenue_1c": "Определяет месяц P&L",
+                "payments": "Месяц = realization связанного заказа",
+                "reconciliation": "Не использовать operation_date для выручки",
+            },
+            {
+                "object": "period_rule",
+                "value": "Aug payment / Jul real",
+                "revenue_orders": "—",
+                "revenue_1c": "В выручку июля",
+                "payments": "В bucket июля по real_month",
+                "reconciliation": "TIMING: не ошибка; cash ≠ accrual",
+            },
+        ]
+    )
+
+
+def build_timing_vs_errors(
+    orders_clean: pd.DataFrame,
+    sales: pd.DataFrame,
+    payments_enriched: pd.DataFrame,
+    fact: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    july = pd.Period("2026-07", "M")
+    fact_j = fact[fact["realization_date"].dt.to_period("M") == july]
+    details: list[dict] = []
+
+    timing = payments_enriched[payments_enriched["is_timing_diff"]]
+    for _, r in timing.iterrows():
+        details.append(
+            {
+                "classification": "TIMING",
+                "issue_type": "Реализация июль / оплата август",
+                "order_id": r["order_id"],
+                "reference": r["operation_id"],
+                "brand_code": r["brand_code"],
+                "realization_date": r["realization_date"],
+                "operation_date": r["operation_date"],
+                "amount_ex_vat": r["amount_ex_vat"],
+                "comment": "Не ошибка данных; cash vs accrual",
+            }
+        )
+
+    manual = fact_j[fact_j["is_manual_1c"]]
+    for _, r in manual.iterrows():
+        details.append(
+            {
+                "classification": "DATA_ERROR",
+                "issue_type": "MANUAL 1C без orders",
+                "order_id": r["order_id"],
+                "reference": r["order_line_id"],
+                "brand_code": r["brand_code"],
+                "realization_date": r["realization_date"],
+                "operation_date": pd.NaT,
+                "amount_ex_vat": r["revenue_ex_vat"],
+                "comment": "Объясняет orders < 1C",
+            }
+        )
+
+    disc = fact_j.copy()
+    disc["delta_line"] = disc["revenue_ex_vat"] - disc["line_revenue_ex_vat"].fillna(0)
+    line_err = disc[(disc["delta_line"].abs() > 0.01) & (~disc["is_manual_1c"])]
+    for _, r in line_err.iterrows():
+        details.append(
+            {
+                "classification": "DATA_ERROR",
+                "issue_type": "Расхождение line calc vs 1C",
+                "order_id": r["order_id"],
+                "reference": r["order_line_id"],
+                "brand_code": r["brand_code"],
+                "realization_date": r["realization_date"],
+                "operation_date": pd.NaT,
+                "amount_ex_vat": r["delta_line"],
+                "comment": "Проверить цену/скидку/дубли",
+            }
+        )
+
+    dup_pay = payments_enriched[
+        payments_enriched.duplicated(subset=["order_id", "operation_type", "amount"], keep=False)
+        & (payments_enriched["operation_type"] == "SALE")
+    ]
+    for _, r in dup_pay.iterrows():
+        details.append(
+            {
+                "classification": "DATA_ERROR",
+                "issue_type": "Дубль SALE",
+                "order_id": r["order_id"],
+                "reference": r["operation_id"],
+                "brand_code": r["brand_code"],
+                "realization_date": r["realization_date"],
+                "operation_date": r["operation_date"],
+                "amount_ex_vat": r["amount_ex_vat"],
+                "comment": "Завышает payments",
+            }
+        )
+
+    orphans = payments_enriched[~payments_enriched["is_linked"]]
+    for _, r in orphans.iterrows():
+        details.append(
+            {
+                "classification": "DATA_ERROR",
+                "issue_type": "Orphan payment (нет sales_1c)",
+                "order_id": r["order_id"],
+                "reference": r["operation_id"],
+                "brand_code": np.nan,
+                "realization_date": pd.NaT,
+                "operation_date": r["operation_date"],
+                "amount_ex_vat": r["amount_ex_vat"],
+                "comment": "Не включать в P&L без привязки",
+            }
+        )
+
+    delivered = set(orders_clean.loc[orders_clean["order_status"] == "DELIVERED", "order_id"])
+    sale_orders = set(payments_enriched.loc[payments_enriched["operation_type"] == "SALE", "order_id"])
+    for oid in sorted(delivered - sale_orders):
+        o = orders_clean[orders_clean["order_id"] == oid].iloc[0]
+        details.append(
+            {
+                "classification": "DATA_ERROR",
+                "issue_type": "DELIVERED без SALE",
+                "order_id": oid,
+                "reference": o["order_line_id"],
+                "brand_code": o["brand_code"],
+                "realization_date": pd.NaT,
+                "operation_date": pd.NaT,
+                "amount_ex_vat": np.nan,
+                "comment": "Блокер контроля оплат",
+            }
+        )
+
+    detail_df = pd.DataFrame(details)
+    if detail_df.empty:
+        summary_df = pd.DataFrame(columns=["classification", "issue_type", "items", "amount_ex_vat"])
+    else:
+        summary_df = (
+            detail_df.groupby(["classification", "issue_type"], dropna=False)
+            .agg(items=("reference", "count"), amount_ex_vat=("amount_ex_vat", "sum"))
+            .reset_index()
+            .sort_values(["classification", "issue_type"])
+        )
+
+    totals = pd.DataFrame(
+        [
+            {
+                "classification": "TIMING",
+                "issue_type": "ИТОГО timing (не ошибка)",
+                "items": len(timing),
+                "amount_ex_vat": timing["amount_ex_vat"].sum(),
+            },
+            {
+                "classification": "DATA_ERROR",
+                "issue_type": "ИТОГО ошибки данных",
+                "items": len(detail_df[detail_df["classification"] == "DATA_ERROR"]),
+                "amount_ex_vat": detail_df.loc[detail_df["classification"] == "DATA_ERROR", "amount_ex_vat"].sum(),
+            },
+            {
+                "classification": "RECON_GAP",
+                "issue_type": "payments vs 1C (июль)",
+                "items": np.nan,
+                "amount_ex_vat": payments_enriched.loc[
+                    (payments_enriched["real_month"] == july) & payments_enriched["is_linked"], "amount_ex_vat"
+                ].sum()
+                - fact_j["revenue_ex_vat"].sum(),
+            },
+            {
+                "classification": "RECON_GAP",
+                "issue_type": "orders vs 1C (июль)",
+                "items": np.nan,
+                "amount_ex_vat": fact_j["line_revenue_ex_vat"].fillna(0).sum() - fact_j["revenue_ex_vat"].sum(),
+            },
+        ]
+    )
+    summary_df = pd.concat([summary_df, totals], ignore_index=True)
+    return summary_df, detail_df
+
+
 def style_header(ws, row: int = 1) -> None:
     for cell in ws[row]:
         cell.fill = HEADER_FILL
@@ -474,6 +714,7 @@ def build_dashboard(wb: Workbook, pnl: pd.DataFrame) -> None:
     ws = wb.create_sheet("Dashboard", 0)
     ws["A1"] = "Управленческий отчёт — Dashboard"
     ws["A1"].font = TITLE_FONT
+    ws["A2"] = "Отчётный период: июнь–июль 2026 (август — лист PnL_Aug_OOR)"
     ws["A3"] = "Месяц"
     ws["B3"] = "2026-07"
     ws["A4"] = "Бренд"
@@ -486,14 +727,14 @@ def build_dashboard(wb: Workbook, pnl: pd.DataFrame) -> None:
     dv_month.add(ws["B3"])
     dv_brand.add(ws["B4"])
 
-    data_start = 4  # PnL sheet: title row 1, header row 3, data row 4
+    data_start = 4
     data_end = data_start + len(pnl) - 1
 
     def col_letter(name: str) -> str:
         idx = list(pnl.columns).index(name) + 1
         return get_column_letter(idx)
 
-    def metric_formula(col_name: str) -> str:
+    def sumifs(col_name: str) -> str:
         col = col_letter(col_name)
         rng_val = f"PnL!{col}${data_start}:{col}${data_end}"
         rng_month = f"PnL!$A${data_start}:$A${data_end}"
@@ -503,33 +744,55 @@ def build_dashboard(wb: Workbook, pnl: pd.DataFrame) -> None:
             f'SUMIFS({rng_val},{rng_month},$B$3,{rng_brand},$B$4))'
         )
 
-    metrics = [
-        ("Выручка без НДС", "revenue_ex_vat"),
-        ("Уникальные заказы", "unique_orders"),
-        ("Единицы", "units"),
-        ("Средний чек", "avg_check"),
-        ("Средняя цена", "avg_price"),
-        ("Средняя скидка", "avg_discount"),
-        ("Себестоимость", "cogs"),
-        ("Валовая прибыль", "gross_profit"),
-        ("Валовая маржа", "gross_margin"),
-        ("Комиссия", "commission_ex_vat"),
-        ("OpEx", "opex_total"),
-        ("Op profit", "operating_profit"),
-        ("План выручки", "plan_revenue"),
-        ("Δ к плану", "plan_delta"),
-        ("% выполнения", "plan_completion_pct"),
+    def weighted_ratio(num_col: str, den_col: str) -> str:
+        num = col_letter(num_col)
+        den = col_letter(den_col)
+        rng_num = f"PnL!{num}${data_start}:{num}${data_end}"
+        rng_den = f"PnL!{den}${data_start}:{den}${data_end}"
+        rng_month = f"PnL!$A${data_start}:$A${data_end}"
+        rng_brand = f"PnL!$B${data_start}:$B${data_end}"
+        all_formula = (
+            f"SUMIFS({rng_num},{rng_month},$B$3)/SUMIFS({rng_den},{rng_month},$B$3)"
+        )
+        brand_formula = (
+            f"SUMIFS({rng_num},{rng_month},$B$3,{rng_brand},$B$4)"
+            f"/SUMIFS({rng_den},{rng_month},$B$3,{rng_brand},$B$4)"
+        )
+        return f'=IF($B$4="ALL",{all_formula},{brand_formula})'
+
+    metrics: list[tuple[str, str]] = [
+        ("Выручка без НДС", sumifs("revenue_ex_vat")),
+        ("Уникальные заказы", sumifs("unique_orders")),
+        ("Единицы", sumifs("units")),
+        ("Средний чек", weighted_ratio("revenue_ex_vat", "unique_orders")),
+        ("Средняя цена", weighted_ratio("revenue_ex_vat", "units")),
+        (
+            "Средняя скидка",
+            f"=1-{weighted_ratio('discount_after_ex_vat', 'discount_before_ex_vat').lstrip('=')}",
+        ),
+        ("Себестоимость", sumifs("cogs")),
+        ("Валовая прибыль", sumifs("gross_profit")),
+        ("Валовая маржа", weighted_ratio("gross_profit", "revenue_ex_vat")),
+        ("Комиссия", sumifs("commission_ex_vat")),
+        ("OpEx", sumifs("opex_total")),
+        ("Op profit", sumifs("operating_profit")),
+        ("План выручки", sumifs("plan_revenue")),
+        ("Δ к плану", sumifs("plan_delta")),
+        (
+            "% выполнения",
+            f"=100*{weighted_ratio('revenue_ex_vat', 'plan_revenue').lstrip('=')}",
+        ),
     ]
 
     ws["A6"] = "Показатель"
     ws["B6"] = "Значение"
     style_header(ws, 6)
 
-    for i, (label, col) in enumerate(metrics, 7):
+    for i, (label, formula) in enumerate(metrics, 7):
         ws.cell(i, 1, label)
-        ws.cell(i, 2, metric_formula(col))
+        ws.cell(i, 2, formula)
 
-    ws.column_dimensions["A"].width = 28
+    ws.column_dimensions["A"].width = 32
     ws.column_dimensions["B"].width = 18
 
 
@@ -543,6 +806,10 @@ def build_excel(
     bridge: pd.DataFrame,
     disc: pd.DataFrame,
     pnl: pd.DataFrame,
+    pnl_august: pd.DataFrame,
+    timing_summary: pd.DataFrame,
+    timing_detail: pd.DataFrame,
+    recognition_rules: pd.DataFrame,
     channel: pd.DataFrame,
     sku: pd.DataFrame,
     missing_docs: pd.DataFrame,
@@ -552,9 +819,24 @@ def build_excel(
     wb.remove(wb.active)
 
     build_dashboard(wb, pnl)
-    write_df_sheet(wb, "PnL", pnl, "P&L по месяцам и брендам")
+    write_df_sheet(
+        wb,
+        "PnL",
+        pnl,
+        "P&L по месяцам и брендам (отчётный период: июнь–июль 2026)",
+    )
+    if not pnl_august.empty:
+        write_df_sheet(
+            wb,
+            "PnL_Aug_OOR",
+            pnl_august,
+            "Вне отчётного периода: реализации с realization_date в августе",
+        )
     write_df_sheet(wb, "Reconciliation", recon, "Сверка источников — июль 2026")
     write_df_sheet(wb, "Bridge_1C", bridge, "Мост корректировок к 1С — июль")
+    write_df_sheet(wb, "Timing_vs_Errors", timing_summary, "Сводка: timing vs ошибки данных — июль")
+    write_df_sheet(wb, "Timing_Detail", timing_detail, "Детализация timing vs ошибки")
+    write_df_sheet(wb, "Recognition_Rules", recognition_rules, "Правила статусов, отмен и возвратов")
     write_df_sheet(wb, "Discrepancies", disc, "Строки, формирующие расхождения")
     write_df_sheet(wb, "Data_Quality", registry, "Реестр проблем качества данных")
     write_df_sheet(wb, "Missing_Docs", missing_docs, "Отсутствующие документы")
@@ -570,6 +852,7 @@ def build_excel(
         ("Raw_Payments", "payments"),
         ("Raw_Plan", "plan"),
         ("Raw_Expenses", "expenses"),
+        ("Raw_Documents", "documents_register"),
         ("Raw_Dictionary", "dictionary"),
     ]:
         write_df_sheet(wb, sheet_name, raw[key])
@@ -618,6 +901,7 @@ def write_registry_md(issues: list[AuditIssue], path: Path) -> None:
             "4. **Payments:** amount и commission → ex VAT (/1.20); REFUND со знаком минус.",
             "5. **Период P&L и сверки:** месяц `realization_date` из sales_1c; платежи — по месяцу реализации заказа.",
             "6. **Исходные листы не изменяются;** все преобразования — staging-листы.",
+            "7. **Timing vs ошибки:** см. листы `Timing_vs_Errors`, `Timing_Detail`, `Recognition_Rules` в Excel.",
             "",
             "## Отсутствующие финансовые документы",
             "",
@@ -634,8 +918,15 @@ def main() -> None:
     payments_enriched = enrich_payments(raw["payments"], raw["sales_1c"])
     fact = fact_table(raw["sales_1c"], orders_clean)
     recon, bridge, disc = reconciliation_july(orders_clean, raw["sales_1c"], payments_enriched)
-    pnl = pnl_table(fact, payments_enriched, raw["expenses"], raw["plan"])
-    channel, sku = channel_sku_tables(fact, orders_clean)
+    pnl_all = pnl_table(fact, payments_enriched, raw["expenses"], raw["plan"])
+    pnl, pnl_august = split_pnl(pnl_all)
+    timing_summary, timing_detail = build_timing_vs_errors(
+        orders_clean, raw["sales_1c"], payments_enriched, fact
+    )
+    recognition_rules = recognition_rules_table()
+    channel, sku = channel_sku_tables(
+        fact[fact["month"].isin(REPORTING_MONTHS)], orders_clean
+    )
     missing_docs = raw["documents_register"][(raw["documents_register"]["expected"]) & (~raw["documents_register"]["received"])]
 
     write_registry_md(issues, OUTPUT_DIR / "data_quality_registry.md")
@@ -650,6 +941,10 @@ def main() -> None:
         bridge,
         disc,
         pnl,
+        pnl_august,
+        timing_summary,
+        timing_detail,
+        recognition_rules,
         channel,
         sku,
         missing_docs,

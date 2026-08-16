@@ -23,6 +23,7 @@
 4. **Payments:** amount и commission → ex VAT (/1.20); REFUND со знаком минус.
 5. **Период P&L и сверки:** месяц `realization_date` из sales_1c; платежи — по месяцу реализации заказа.
 6. **Исходные листы не изменяются;** все преобразования — staging-листы.
+7. **Timing vs ошибки:** см. листы `Timing_vs_Errors`, `Timing_Detail`, `Recognition_Rules` в Excel.
 
 ## Отсутствующие финансовые документы
 
