@@ -4,8 +4,8 @@
 
 set -euo pipefail
 
-REPO_NAME="${1:-management-reporting-task}"
-GITHUB_USER="Artem_Perminov"
+REPO_NAME="${1:-Artem_Perminov}"
+GITHUB_USER="neukuhren"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 if [[ -z "${GITHUB_TOKEN:-}" ]]; then
